@@ -19,19 +19,25 @@ vi.mock("@/lib/ratelimit", () => ({
 import { generatePaletteFromMood } from "../generate-palette";
 
 /**
- * Regression tests for the Z.AI provider call + ADR-0006 input validation.
+ * Regression tests for the Ollama Cloud provider call + ADR-0006 input
+ * validation.
  *
- * The core bug (2026-06-16): glm-4.7-flash reasons by default. With thinking
- * left on, reasoning consumed the entire token budget and `content` came back
- * empty → INVALID_FORMAT. The first describe block locks down that thinking is
- * disabled.
+ * The core bug (2026-06-16, Z.AI glm-4.7-flash): reasoning is on by default.
+ * With thinking left on, reasoning consumed the entire token budget and
+ * `content` came back empty → INVALID_FORMAT. The first describe block locks
+ * down that a minimal supported reasoning level is requested
+ * (`reasoning_effort: "low"`) and that JSON mode is requested
+ * (`response_format`), carrying the guard over to Ollama Cloud (ADR-0007).
+ * glm-5.3-flash cannot disable thinking (verified via /api/show: levels are
+ * low/high/max, default max) — an unsupported level like "none" would resolve
+ * to the default, so "low" is the correct guard.
  *
  * Rate-limit integration is tested by controlling {@link mockEnforceRateLimit}:
  *   - `null`           → action proceeds (fail-open or allowed)
  *   - RATE_LIMITED obj → action short-circuits before the provider call
  */
 
-const ORIGINAL_KEY = process.env.ZAI_API_KEY;
+const ORIGINAL_KEY = process.env.OLLAMA_API_KEY;
 const ORIGINAL_FETCH = globalThis.fetch;
 
 /** Builds an OpenAI-shaped chat-completion response with the given content. */
@@ -53,20 +59,20 @@ function chatResponse(content: string, extras: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
-  process.env.ZAI_API_KEY = "test-key";
+  process.env.OLLAMA_API_KEY = "test-key";
   // Default: rate limiter allows the request through (fail-open / under quota).
   mockEnforceRateLimit.mockResolvedValue(null);
 });
 
 afterEach(() => {
-  process.env.ZAI_API_KEY = ORIGINAL_KEY;
+  process.env.OLLAMA_API_KEY = ORIGINAL_KEY;
   globalThis.fetch = ORIGINAL_FETCH;
   vi.restoreAllMocks();
   mockEnforceRateLimit.mockReset();
 });
 
-describe("generatePaletteFromMood — thinking must be disabled", () => {
-  it("sends thinking.type === 'disabled' in the request body", async () => {
+describe("generatePaletteFromMood — minimal reasoning level + JSON mode requested", () => {
+  it("sends reasoning_effort === 'low' and response_format JSON mode (ADR-0007)", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       chatResponse(
         JSON.stringify({
@@ -85,7 +91,8 @@ describe("generatePaletteFromMood — thinking must be disabled", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [, init] = fetchMock.mock.calls[0];
     const body = JSON.parse((init as RequestInit).body as string);
-    expect(body.thinking).toEqual({ type: "disabled" });
+    expect(body.reasoning_effort).toBe("low");
+    expect(body.response_format).toEqual({ type: "json_object" });
   });
 
   it("wraps the mood in <user_input> tags (ADR-0006 anti-injection)", async () => {
@@ -159,8 +166,8 @@ describe("generatePaletteFromMood — failure modes", () => {
     expect(result.errorCode).toBe("INVALID_FORMAT");
   });
 
-  it("returns NOT_CONFIGURED when ZAI_API_KEY is missing", async () => {
-    delete process.env.ZAI_API_KEY;
+  it("returns NOT_CONFIGURED when OLLAMA_API_KEY is missing", async () => {
+    delete process.env.OLLAMA_API_KEY;
     globalThis.fetch = vi.fn() as unknown as typeof fetch;
 
     const result = await generatePaletteFromMood("warm sunset");

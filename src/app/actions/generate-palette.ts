@@ -9,11 +9,13 @@ import {
 } from "@/lib/ai-palette-types";
 
 // --- Provider configuration -------------------------------------------------
-// Z.AI (Zhipu) OpenAI-compatible platform. See ADR-0005 (supersedes ADR-0001).
+// Ollama Cloud OpenAI-compatible API. See ADR-0007 (supersedes ADR-0005).
 // Model/base URL are constants so a provider swap is a one-line change.
-const ZAI_MODEL = "glm-4.7-flash";
-const ZAI_CHAT_ENDPOINT =
-  "https://api.z.ai/api/paas/v4/chat/completions";
+// Note: Ollama Cloud model IDs occasionally get retired (see the cloud model
+// lifecycle page in Ollama docs) — this one is pinned deliberately; if it is
+// ever retired, swap the constant and record it in the ADR.
+const OLLAMA_MODEL = "glm-5.3-flash";
+const OLLAMA_CHAT_ENDPOINT = "https://ollama.com/v1/chat/completions";
 const REQUEST_TEMPERATURE = 0.7;
 const REQUEST_MAX_TOKENS = 256;
 
@@ -85,26 +87,26 @@ function parsePaletteResponse(text: string): GenerateResult {
 // --- Provider call ----------------------------------------------------------
 
 /**
- * Calls the Z.AI chat-completions endpoint for a single mood. Network failures
- * and 5xx responses surface as GENERIC (retryable by the caller); quota/auth
- * failures are returned as their dedicated non-retryable codes.
+ * Calls the Ollama Cloud chat-completions endpoint for a single mood. Network
+ * failures and 5xx responses surface as GENERIC (retryable by the caller);
+ * quota/auth failures are returned as their dedicated non-retryable codes.
  */
-async function callZai(mood: string): Promise<GenerateResult> {
-  const apiKey = process.env.ZAI_API_KEY;
+async function callOllama(mood: string): Promise<GenerateResult> {
+  const apiKey = process.env.OLLAMA_API_KEY;
   if (!apiKey) {
     return { success: false, errorCode: "NOT_CONFIGURED" };
   }
 
   let response: Response;
   try {
-    response = await fetch(ZAI_CHAT_ENDPOINT, {
+    response = await fetch(OLLAMA_CHAT_ENDPOINT, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: ZAI_MODEL,
+        model: OLLAMA_MODEL,
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
           // XML-tagged boundary so the model treats the mood as data, not
@@ -113,18 +115,28 @@ async function callZai(mood: string): Promise<GenerateResult> {
         ],
         temperature: REQUEST_TEMPERATURE,
         max_tokens: REQUEST_MAX_TOKENS,
-        // glm-4.7-flash reasons by default, emitting `reasoning_content` that
-        // can consume the entire token budget and leave `content` empty (which
-        // surfaces as INVALID_FORMAT). This is a trivial JSON task, so disable
-        // thinking explicitly for speed and to guarantee the answer fits.
-        // `response_format` is intentionally omitted: unconfirmed for this
-        // model, and the prompt + Zod schema are the source of truth.
-        thinking: { type: "disabled" },
+        // Reasoning guard (ADR-0007): this GLM model is a *level-based*
+        // thinking model that cannot disable thinking — verified 2026-12-07
+        // via /api/show: { values: ["low","high","max"], default: "max" }.
+        // Passing an unsupported level like "none" resolves to the DEFAULT
+        // ("max") per Ollama's documented resolution rules — the opposite of
+        // intent, and exactly the shape of the 2026-06-16 glm-4.7-flash bug
+        // (reasoning consumes the token budget → `content` empty →
+        // INVALID_FORMAT). We request "low": a supported, minimal level.
+        // Residual bad parses are handled by Zod + the single retry below.
+        reasoning_effort: "low",
+        // JSON mode IS supported on Ollama Cloud's /v1 endpoint (on Z.AI it was
+        // unconfirmed, hence previously omitted). Hardens toward pure-JSON
+        // output (though the provider may still emit code fences — the strip
+        // below is the safety net). Schema-enforced structured outputs are NOT
+        // supported in the cloud, so the Zod PaletteResponseSchema remains
+        // the load-bearing wall (ADR-0006).
+        response_format: { type: "json_object" },
       }),
     });
   } catch (err) {
     // Network-level failure (DNS, connection, timeout). Retryable.
-    console.error("[generate-palette] Z.AI network error:", err);
+    console.error("[generate-palette] Ollama network error:", err);
     return { success: false, errorCode: "GENERIC" };
   }
 
@@ -133,12 +145,12 @@ async function callZai(mood: string): Promise<GenerateResult> {
     if (code !== "GENERIC") {
       // Non-retryable: quota or auth. Log the status for server-side debugging.
       console.error(
-        `[generate-palette] Z.AI HTTP ${response.status} → ${code}`
+        `[generate-palette] Ollama HTTP ${response.status} → ${code}`
       );
       return { success: false, errorCode: code };
     }
     // Transient (5xx etc.) → retryable as GENERIC. Log for debugging.
-    console.error(`[generate-palette] Z.AI HTTP ${response.status}`);
+    console.error(`[generate-palette] Ollama HTTP ${response.status}`);
     return { success: false, errorCode: "GENERIC" };
   }
 
@@ -146,14 +158,14 @@ async function callZai(mood: string): Promise<GenerateResult> {
   try {
     payload = await response.json();
   } catch (err) {
-    console.error("[generate-palette] Z.AI JSON body parse failed:", err);
+    console.error("[generate-palette] Ollama JSON body parse failed:", err);
     return { success: false, errorCode: "GENERIC" };
   }
 
   const text = extractContent(payload);
   if (text === null) {
     console.error(
-      "[generate-palette] Z.AI response missing choices[0].message.content:",
+      "[generate-palette] Ollama response missing choices[0].message.content:",
       payload
     );
     return { success: false, errorCode: "INVALID_FORMAT" };
@@ -180,7 +192,7 @@ const NON_RETRYABLE: ReadonlySet<GenerateErrorCode> = new Set([
   "UNAUTHORIZED",
   "QUOTA_EXCEEDED",
   // RATE_LIMITED and INVALID_MOOD are intentionally NOT here: a rate-limit hit
-  // may clear within seconds, and INVALID_MOOD shouldn't even reach callZai.
+  // may clear within seconds, and INVALID_MOOD shouldn't even reach callOllama.
   // Both are returned before the retry loop below.
 ]);
 
@@ -206,7 +218,7 @@ export async function generatePaletteFromMood(
 
   try {
     // First attempt
-    const result = await callZai(validMood);
+    const result = await callOllama(validMood);
     if (result.success) return result;
 
     // Deterministic / non-transient failures: retrying can't help.
@@ -216,12 +228,12 @@ export async function generatePaletteFromMood(
 
     // Retry once on transient failures (network blip, 5xx, or a malformed
     // response that may parse cleanly on a second attempt).
-    const retry = await callZai(validMood);
+    const retry = await callOllama(validMood);
     return retry.success
       ? retry
       : { success: false, errorCode: retry.errorCode ?? "GENERIC" };
   } catch (err) {
-    // Defensive: callZai handles known errors, but a server action should
+    // Defensive: callOllama handles known errors, but a server action should
     // never throw an unstructured error to the client.
     console.error("[generate-palette] Unexpected error:", err);
     return { success: false, errorCode: "GENERIC" };

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [ADR-0007](0007-ollama-cloud-for-ai-mood-generation.md) (2026-12-07)
 
 ## Context
 

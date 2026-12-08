@@ -12,7 +12,7 @@ import type { GenerateResult } from "./ai-palette-types";
  * limit concern separable from the provider-call concern.
  */
 
-/** Sliding-window size. Counted in user submissions, not Z.AI calls. */
+/** Sliding-window size. Counted in user submissions, not provider API calls. */
 export const RATE_LIMIT_MAX_REQUESTS = 10;
 
 /** Window duration in seconds. */
